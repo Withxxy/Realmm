@@ -4,7 +4,7 @@
 
 ```text
 ================================================
-                 Realmm 2.4.2
+                 Realmm 2.4.3
 ================================================
  Realm：Realm 2.9.6
  服务：运行中    管理器：systemd    启用：2 条 / 暂停：0 条
@@ -61,7 +61,13 @@ wget -qO /usr/local/bin/realmm \
 
 之后任何目录输入 `realmm` 即可打开菜单。
 
-> 想先检查再安装：先下载到 `/tmp/realmm.sh`，执行 `bash -n /tmp/realmm.sh` 做语法检查，再 `install -m 755 /tmp/realmm.sh /usr/local/bin/realmm`。
+> 想先校验 SHA256 与代码再安装（可选）：
+> ```bash
+> curl -fLO https://raw.githubusercontent.com/Withxxy/Realmm/main/realmm.sh \
+>   && curl -fLO https://raw.githubusercontent.com/Withxxy/Realmm/main/realmm.sh.sha256 \
+>   && sha256sum -c realmm.sh.sha256 && bash -n realmm.sh \
+>   && install -m 755 realmm.sh /usr/local/bin/realmm && rm -f realmm.sh realmm.sh.sha256 && realmm
+> ```
 
 ## 快速开始
 

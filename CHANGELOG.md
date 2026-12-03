@@ -2,6 +2,12 @@
 
 版本号与 `realmm.sh` 顶部的 `VERSION` 一致。
 
+## [2.4.3]
+
+- **补齐带下划线敏感键名与 Bearer 凭据脱敏**：升级 `redact_diag_text` 规则，完整覆盖 `api_key`、`access_token`、`client_secret`、`private_key`、`authorization`、`credential`、`psk` 等组合键名。
+- **拦截云厂商实例元数据转发目标**：配置校验禁止将转发目标指向云实例 Metadata 地址（如 `169.254.169.254`、`169.254.170.2`、`100.100.100.200`、`fd00:ec2::254`、`metadata.google.internal`），保留正常 `127.0.0.1` 回环与内网地址用途。
+- **服务权限与依赖供应链加固**：`realm.service` 与自动更新服务补充 `UMask=0077` 并收紧文件日志 `0600` 权限；日志轮转临时文件移出 `/tmp`；旧系统 `pip` 安装 `tomli==2.0.2` 兜底时强制启用 `--require-hashes --only-binary :all:` 校验官方 SHA256；文档补充预校验 SHA256 分步安装命令。
+
 ## [2.4.2]
 
 - **每日 `04:30` 自动更新改为默认关闭**：不再在安装或启动时默认开启后台 root 自更新，消除上游账号失守时的供应链静默投毒风险；仍可通过菜单 `22` 或 `realmm auto-update on|off|status` 按需手动启停。

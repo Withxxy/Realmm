@@ -3,7 +3,7 @@
 # 配置唯一数据源：/etc/realm/config.toml
 # 不再通过 rules.list 重建配置，避免覆盖 AI 写入的自定义 TOML 参数。
 
-VERSION="2.4.2"
+VERSION="2.4.3"
 umask 077
 
 RULE_DIR="/etc/realm"
@@ -266,7 +266,8 @@ log_auto_update() {
   sz="$(wc -c < "$AUTO_UPDATE_LOG" 2>/dev/null || echo 0)"
   if (( sz > 204800 )); then
     local tmp
-    tmp="$(mktemp /tmp/realmm-autolog.XXXXXX 2>/dev/null)" || return 0
+    tmp="$(mktemp /var/log/.realmm-autolog.XXXXXX 2>/dev/null)" || return 0
+    chmod 600 "$tmp" 2>/dev/null || true
     tail -n 500 "$AUTO_UPDATE_LOG" > "$tmp" 2>/dev/null && mv -f "$tmp" "$AUTO_UPDATE_LOG" 2>/dev/null || rm -f "$tmp"
   fi
 }
@@ -326,6 +327,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+UMask=0077
 TimeoutStartSec=180
 EnvironmentFile=-$AUTO_UPDATE_ENV
 ExecStart=$MANAGER --update-auto
@@ -565,7 +567,16 @@ ensure_toml_parser() {
     yum install -y -q python3 python3-tomli >/dev/null 2>&1 || yum install -y -q python3 >/dev/null 2>&1 || true
   fi
   if ! toml_module_available && command -v python3 >/dev/null 2>&1 && python3 -m pip --version >/dev/null 2>&1; then
-    python3 -m pip install --quiet tomli >/dev/null 2>&1 || python3 -m pip install --quiet --break-system-packages tomli >/dev/null 2>&1 || true
+    local req_tmp
+    req_tmp="$(mktemp 2>/dev/null)" || req_tmp=""
+    if [[ -n "$req_tmp" ]]; then
+      cat > "$req_tmp" <<'REQ'
+tomli==2.0.2 --hash=sha256:2ebe24485c53d303f690b0ec092806a085f07af5a5aa1464f3931eec36caaa38 --hash=sha256:d46d457a85337051c36524bc5349dd91b1877838e2979ac5ced3e710ed8a60ed
+REQ
+      python3 -m pip install --quiet --require-hashes --only-binary :all: -r "$req_tmp" >/dev/null 2>&1 \
+        || python3 -m pip install --quiet --break-system-packages --require-hashes --only-binary :all: -r "$req_tmp" >/dev/null 2>&1 || true
+      rm -f "$req_tmp"
+    fi
   fi
   if toml_module_available; then ok "TOML 解析依赖已就绪"; return 0; fi
   err "仍未找到 tomllib/tomli。请安装 Python 3.11+，或执行 pip3 install tomli 后重试。"
@@ -605,6 +616,7 @@ ensure_tools() {
 toml_tool() {
   python3 - "$@" <<'PY'
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -623,6 +635,39 @@ except ImportError:
 op = sys.argv[1]
 path = sys.argv[2]
 
+BLOCKED_META_IPS = {
+    ipaddress.ip_address("169.254.169.254"),
+    ipaddress.ip_address("169.254.170.2"),
+    ipaddress.ip_address("100.100.100.200"),
+    ipaddress.ip_address("fd00:ec2::254"),
+}
+BLOCKED_META_HOSTS = {"metadata.google.internal", "metadata.azure.com", "instance-data"}
+
+
+def extract_host(addr):
+    s = str(addr).strip()
+    if s.startswith("["):
+        m = re.match(r"^\[([^\]]+)\]:\d+$", s)
+        return m.group(1) if m else ""
+    if ":" in s:
+        return s.rsplit(":", 1)[0]
+    return s
+
+
+def check_remote_target_safe(n, remote_val):
+    host = extract_host(remote_val)
+    if not host:
+        return
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj in BLOCKED_META_IPS:
+            raise ValueError(f"第 {n} 条 endpoint 目标地址禁止指向云平台实例元数据服务（{host}）")
+    except ValueError as exc:
+        if "元数据服务" in str(exc):
+            raise
+        if host.lower().rstrip(".") in BLOCKED_META_HOSTS:
+            raise ValueError(f"第 {n} 条 endpoint 目标域名禁止指向云平台实例元数据服务（{host}）")
+
 
 def read_config(p):
     with open(p, "rb") as f:
@@ -639,6 +684,7 @@ def read_config(p):
             raise ValueError(f"第 {n} 条 endpoint 不是有效表")
         if "listen" not in ep or "remote" not in ep:
             raise ValueError(f"第 {n} 条 endpoint 缺少 listen 或 remote")
+        check_remote_target_safe(n, ep["remote"])
     return data, eps
 
 
@@ -1294,6 +1340,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
+UMask=0077
 WorkingDirectory=$RULE_DIR
 ExecStart=$BIN -c $CONF
 Restart=on-failure
@@ -1806,6 +1853,10 @@ apply_config() {
   fi
   sleep 2
   if service_active; then
+    load_config_meta
+    if [[ -n "$CFG_LOG_OUTPUT" && "$CFG_LOG_OUTPUT" != "stdout" && "$CFG_LOG_OUTPUT" != "stderr" && -f "$CFG_LOG_OUTPUT" ]]; then
+      chmod 600 "$CFG_LOG_OUTPUT" 2>/dev/null || true
+    fi
     ok "配置已应用，Realm 服务运行正常"
     fw_sync_config
     return 0
@@ -3018,7 +3069,11 @@ def mask_dom(m):
     return f"***.{m.group(1)}"
 
 
-text = re.sub(r'(?i)\b(password|passwd|pwd|token|secret|key|auth)\s*([=:])\s*("[^"]*"|\'[^\']*\'|[^\s,;]+)', r'\1\2"***"', text)
+text = re.sub(
+    r'(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|pwd|token|secret|key|auth|credential|psk)[A-Za-z0-9_.-]*)\s*([=:])\s*("[^"]*"|\'[^\']*\'|(?:Bearer\s+|Basic\s+)?[^\s,;#\r\n]+)',
+    r'\1\2"***"',
+    text,
+)
 text = re.sub(r'\b(?:[A-Za-z0-9-]+\.)+([A-Za-z]{2,})(?=:\d+\b|["\';\s]|$)', mask_dom, text, flags=re.M)
 text = re.sub(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', mask_v4, text)
 text = re.sub(r'(?<![0-9A-Fa-f:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![0-9A-Fa-f:])', mask_v6, text)
@@ -3324,9 +3379,16 @@ PY
   verify_script_sha256 "$sha_sample" 1 "file://${sha_sample}.sha256" || return 1
   printf '0000000000000000000000000000000000000000000000000000000000000000  sample.txt\n' > "${sha_sample}.sha256"
   if verify_script_sha256 "$sha_sample" 1 "file://${sha_sample}.sha256" >/dev/null 2>&1; then return 1; fi
+  # 云平台实例元数据地址必须被拦截
+  local meta_conf="$tmp/meta_ip.toml" meta_host_conf="$tmp/meta_host.toml"
+  printf '[[endpoints]]\nlisten = "0.0.0.0:10081"\nremote = "169.254.169.254:80"\n' > "$meta_conf"
+  if toml_validate "$meta_conf" >/dev/null 2>&1; then return 1; fi
+  printf '[[endpoints]]\nlisten = "0.0.0.0:10081"\nremote = "metadata.google.internal:80"\n' > "$meta_host_conf"
+  if toml_validate "$meta_host_conf" >/dev/null 2>&1; then return 1; fi
+
   local red_out
-  red_out="$(printf 'IPv4: 203.0.113.10 | IPv6: 2001:db8::10\nremote = "sub.example.com:443"\npassword=mysecret\nsysctl net.ipv6.conf.all.forwarding = 1\nlisten = "0.0.0.0:10081"\n' | redact_diag_text)"
-  [[ "$red_out" == *"203.0.x.x"* && "$red_out" == *"2001:0db8:x:x::xxxx"* && "$red_out" == *"***.com:443"* && "$red_out" == *'password="***"'* && "$red_out" == *"net.ipv6.conf.all.forwarding"* && "$red_out" == *"0.0.0.0:10081"* ]] || return 1
+  red_out="$(printf 'IPv4: 203.0.113.10 | IPv6: 2001:db8::10\nremote = "sub.example.com:443"\npassword=mysecret\napi_key = "ak_123"\naccess_token = "tok_456"\nclient_secret = '\''cs_789'\''\nprivate_key = "pk_abc"\nauthorization: Bearer jwt_xyz\nsysctl net.ipv6.conf.all.forwarding = 1\nlisten = "0.0.0.0:10081"\n' | redact_diag_text)"
+  [[ "$red_out" == *"203.0.x.x"* && "$red_out" == *"2001:0db8:x:x::xxxx"* && "$red_out" == *"***.com:443"* && "$red_out" == *'password="***"'* && "$red_out" == *'api_key="***"'* && "$red_out" == *'access_token="***"'* && "$red_out" == *'client_secret="***"'* && "$red_out" == *'private_key="***"'* && "$red_out" == *'authorization:"***"'* && "$red_out" == *"net.ipv6.conf.all.forwarding"* && "$red_out" == *"0.0.0.0:10081"* ]] || return 1
   show_usage | grep -q -- '--update-auto' || return 1
   show_usage | grep -q -- 'auto-update' || return 1
   echo "自检通过：TOML 校验、行尾注释表头保护、meta/log-level、增删改查、暂停/恢复、端口冲突、TCP 诊断、代理前缀、自动更新及旧版导入均正常。"
